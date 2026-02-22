@@ -81,30 +81,37 @@ impl DateCommand {
     }
 }
 
-/// Replace the digit at `col` of the ISO formatted `date`, advancing `col`.
+/// Replace the digit at `col` of the displayed `date`, advancing `col`.
 /// Invalid dates are rejected (or, for month/day, fixed up by adjusting the next digit).
-pub fn add_digit(col: &mut usize, digit: u8, date: &mut chrono::NaiveDate) {
-    let str_date = format!("{}", date.format("%Y-%m-%d"));
+/// The date is displayed as 'YYYY-mm-dd', or with `german` as 'dd.mm.yyyy'.
+pub fn add_digit(col: &mut usize, digit: u8, date: &mut chrono::NaiveDate, german: bool) {
+    // (format, columns where the fix-up may adjust the next digit, separator columns)
+    let (format, fixup_cols, separator_cols) = if german {
+        ("%d.%m.%Y", [0, 3], [2, 5])
+    } else {
+        ("%Y-%m-%d", [5, 8], [4, 7])
+    };
+    let str_date = format!("{}", date.format(format));
     //replace char at col with digit
     let mut chars: Vec<char> = str_date.chars().collect();
     chars[*col] = std::char::from_digit(digit as u32, 10).unwrap();
     let new_str_date: String = chars.into_iter().collect();
-    let mut new_date = chrono::NaiveDate::parse_from_str(&new_str_date, "%Y-%m-%d");
+    let mut new_date = chrono::NaiveDate::parse_from_str(&new_str_date, format);
 
-    if new_date.is_err() && ((*col == 5) || (*col == 8)) {
+    if new_date.is_err() && fixup_cols.contains(col) {
         let mut chars: Vec<char> = str_date.chars().collect();
         chars[*col] = std::char::from_digit(digit as u32, 10).unwrap();
         chars[*col + 1] = if digit == 0 { '1' } else { '0' };
         let new_str_date: String = chars.into_iter().collect();
-        new_date = chrono::NaiveDate::parse_from_str(&new_str_date, "%Y-%m-%d");
+        new_date = chrono::NaiveDate::parse_from_str(&new_str_date, format);
     }
 
     if let Ok(new_date) = new_date {
         *date = new_date;
         *col += 1;
-        if (*col == 4) || (*col == 7) {
+        if separator_cols.contains(col) {
             *col += 1;
-        } else if *col == 4 + 3 + 3 {
+        } else if *col == 10 {
             *col = 0;
         }
     }
@@ -116,6 +123,27 @@ mod tests {
 
     fn args(cmd: &str) -> Vec<String> {
         DateCommand::parse(cmd).unwrap().args_for("2026-11-30")
+    }
+
+    fn type_digits(digits: &str, german: bool) -> (chrono::NaiveDate, usize) {
+        let mut date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let mut col = 0;
+        for d in digits.chars() {
+            add_digit(&mut col, d.to_digit(10).unwrap() as u8, &mut date, german);
+        }
+        (date, col)
+    }
+
+    #[test]
+    fn test_add_digit() {
+        let ymd = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(type_digits("20270315", false), (ymd(2027, 3, 15), 0));
+        assert_eq!(type_digits("1503", true), (ymd(2026, 3, 15), 6));
+        assert_eq!(type_digits("15032027", true), (ymd(2027, 3, 15), 0));
+        // day '31' => invalid in November, the '1' is ignored (cursor stays)
+        assert_eq!(type_digits("31", true), (ymd(2026, 11, 30), 1));
+        // month '13' => invalid, the '3' is ignored
+        assert_eq!(type_digits("3013", true), (ymd(2026, 11, 30), 4));
     }
 
     #[test]

@@ -1078,7 +1078,7 @@ fn enter_digit(cursor: &mut usize, digit: u32, minute: &mut u32, date: &mut Naiv
     } else {
         let before = *cursor - DATE_OFFSET;
         let mut date_col = before;
-        add_digit(&mut date_col, digit as u8, date);
+        add_digit(&mut date_col, digit as u8, date, false);
         // add_digit wraps from the last day digit to the year => back to the hour
         *cursor = if date_col < before {
             0
