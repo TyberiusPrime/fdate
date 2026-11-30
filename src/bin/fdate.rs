@@ -1,9 +1,18 @@
 use anyhow::{Context, Result};
 use chrono::Datelike;
 use tuikit::prelude::*;
-use fdate::{add_digit, is_string_iso_date, DateCommand};
+use fdate::{add_digit, is_string_iso_date, unknown_argument, DateCommand};
 
 const MAX_SEARCH_RESULT_DEFAULT: usize = 5;
+
+/// Options that take a value (as --option=<value>).
+const VALUE_OPTIONS: &[&str] = &[
+    "--title",
+    "--highlight",
+    "--search",
+    "--output-filename",
+    "--max-results",
+];
 
 pub fn print_help() {
     println!("fdate - show an interactive calendar on the console");
@@ -79,7 +88,7 @@ fn main() -> Result<()> {
             start_date = chrono::NaiveDate::parse_from_str(&arg, "%Y-%m-%d")
                 .with_context(|| format!("Failed to parsed date '{}'", arg))?;
         } else {
-            println!("Unknown argument '{}'", arg);
+            println!("{}", unknown_argument(&arg, VALUE_OPTIONS));
             std::process::exit(1);
         }
     }

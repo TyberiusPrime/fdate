@@ -17,6 +17,16 @@ pub fn is_string_iso_date(maybe_a_date: &str) -> bool {
     true
 }
 
+/// Error text for an argument we don't know - with a hint if it's an option
+/// taking a value, written without '=' (as in '--title foo').
+pub fn unknown_argument(arg: &str, value_options: &[&str]) -> String {
+    if value_options.contains(&arg) {
+        format!("'{}' needs a value: use {}=<value> (with '=', not a space)", arg, arg)
+    } else {
+        format!("Unknown argument '{}'", arg)
+    }
+}
+
 /// An external command with '{}' date placeholders, as passed to --search / --query.
 ///
 /// Split shell-style once, up front, so quoting errors are reported at startup
@@ -106,6 +116,16 @@ mod tests {
 
     fn args(cmd: &str) -> Vec<String> {
         DateCommand::parse(cmd).unwrap().args_for("2026-11-30")
+    }
+
+    #[test]
+    fn test_unknown_argument() {
+        let opts = ["--title", "--output-filename"];
+        assert_eq!(
+            unknown_argument("--output-filename", &opts),
+            "'--output-filename' needs a value: use --output-filename=<value> (with '=', not a space)"
+        );
+        assert_eq!(unknown_argument("--nope", &opts), "Unknown argument '--nope'");
     }
 
     #[test]

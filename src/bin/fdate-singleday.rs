@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, NaiveDate, Timelike};
-use fdate::{add_digit, is_string_iso_date, DateCommand};
+use fdate::{add_digit, is_string_iso_date, unknown_argument, DateCommand};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Read};
 use tuikit::prelude::*;
@@ -25,6 +25,18 @@ const TEXT_ON_DARK_COLOR: Color = Color::Rgb(0xff, 0xff, 0xff);
 const TEXT_ON_LIGHT_COLOR: Color = Color::Rgb(0x00, 0x00, 0x00);
 /// Block times are the text color faded this far towards the block color.
 const MUTED_TEXT_FADE: f32 = 0.4;
+
+/// Options that take a value (as --option=<value>).
+const VALUE_OPTIONS: &[&str] = &[
+    "--title",
+    "--block-len",
+    "--start",
+    "--end",
+    "--colors",
+    "--tag-colors",
+    "--query",
+    "--output-filename",
+];
 
 pub fn print_help() {
     println!("fdate-singleday - show one day interactive in console...");
@@ -1145,7 +1157,7 @@ fn main() -> Result<()> {
             start_date = NaiveDate::parse_from_str(&arg, "%Y-%m-%d")
                 .with_context(|| format!("Failed to parsed date '{}'", arg))?;
         } else {
-            println!("Unknown argument '{}'", arg);
+            println!("{}", unknown_argument(&arg, VALUE_OPTIONS));
             std::process::exit(1);
         }
     }
