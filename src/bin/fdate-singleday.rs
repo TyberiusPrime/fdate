@@ -62,7 +62,7 @@ pub fn print_help() {
     println!(
         "\t M/T/W/H/F/S/U - go to last monday/tuesday/wednesday/thursday/friday/saturday/sunday"
     );
-    println!("\t digits - enter time & date ('HH:MM YYYY-mm-dd'). No ':' or '-' necessary.");
+    println!("\t digits - enter time & date ('HH:MM YYYY-mm-dd', or with --german 'HH:MM dd.mm.yyyy'). No ':', '-' or '.' necessary.");
     println!("\t tab - jump to the next field (hour/minute/year/month/day)");
     println!("\t backspace - go back one character in entered time & date");
     println!("\t Enter - leave, print chosen date & timeslot ('YYYY-mm-dd HH:MM'), exit code 0");
@@ -70,7 +70,8 @@ pub fn print_help() {
     println!();
     println!("CLI options");
     println!("\t -h | --help - print this help");
-    println!("\t YYYY-mm-dd - default / start date");
+    println!("\t YYYY-mm-dd - default / start date (ISO format)");
+    println!("\t --german - enter dates in German style (dd.mm.yyyy) in the TUI; output remains YYYY-mm-dd");
     println!("\t --block-len=<minutes> - assume this default block length, defaults to {BLOCK_LEN_DEFAULT}min.");
     println!("\t --start=<hour:minute> - days start here (default: 08:00 or min of time, rounded down on hour)");
     println!("\t --end=<hour:minute> - days end here (default: 18:00 or max of time, rounded up on hour)");
@@ -923,6 +924,7 @@ fn draw(
     selected: u32,
     scroll: &mut usize,
     cursor_column: usize,
+    german: bool,
     warnings: &[String],
     debug_line: Option<String>,
 ) -> Result<()> {
@@ -934,10 +936,11 @@ fn draw(
     let now_minute = (now.date() == date).then(|| now.hour() * 60 + now.minute());
 
     let str_date = format!(
-        "{}{} {}",
+        "{}{} {} {}",
         title,
         fmt_hm(selected),
-        date.format("%Y-%m-%d %a WN %V")
+        date.format(date_format(german)),
+        date.format("%a WN %V")
     );
     screen.print(
         0,
@@ -1040,10 +1043,34 @@ fn parse_time_arg(arg: &str, prefix: &str) -> Result<u32> {
     }
 }
 
-// The editable part of the title line is 'HH:MM YYYY-mm-dd'; the cursor
-// column runs across both.
+// The editable part of the title line is 'HH:MM YYYY-mm-dd' (or with
+// --german 'HH:MM dd.mm.yyyy'); the cursor column runs across both.
 const DATE_OFFSET: usize = 6;
-const SEPARATOR_COLUMNS: [usize; 4] = [2, 5, DATE_OFFSET + 4, DATE_OFFSET + 7];
+
+fn date_format(german: bool) -> &'static str {
+    if german {
+        "%d.%m.%Y"
+    } else {
+        "%Y-%m-%d"
+    }
+}
+
+fn separator_columns(german: bool) -> [usize; 4] {
+    if german {
+        [2, 5, DATE_OFFSET + 2, DATE_OFFSET + 5]
+    } else {
+        [2, 5, DATE_OFFSET + 4, DATE_OFFSET + 7]
+    }
+}
+
+/// where tab jumps to: minute, then the three date fields
+fn field_starts(german: bool) -> [usize; 4] {
+    if german {
+        [3, DATE_OFFSET, DATE_OFFSET + 3, DATE_OFFSET + 6]
+    } else {
+        [3, DATE_OFFSET, DATE_OFFSET + 5, DATE_OFFSET + 8]
+    }
+}
 
 /// Type a digit into 'HH:MM' at col (0, 1, 3, 4). Returns false (and changes
 /// nothing) if that can't become a valid time.
@@ -1065,7 +1092,13 @@ fn time_digit(minute: &mut u32, col: usize, digit: u32) -> bool {
 }
 
 /// A digit typed at the cursor - into the time or the date.
-fn enter_digit(cursor: &mut usize, digit: u32, minute: &mut u32, date: &mut NaiveDate) {
+fn enter_digit(
+    cursor: &mut usize,
+    digit: u32,
+    minute: &mut u32,
+    date: &mut NaiveDate,
+    german: bool,
+) {
     if *cursor < DATE_OFFSET {
         if time_digit(minute, *cursor, digit) {
             *cursor = match *cursor {
@@ -1078,8 +1111,8 @@ fn enter_digit(cursor: &mut usize, digit: u32, minute: &mut u32, date: &mut Naiv
     } else {
         let before = *cursor - DATE_OFFSET;
         let mut date_col = before;
-        add_digit(&mut date_col, digit as u8, date, false);
-        // add_digit wraps from the last day digit to the year => back to the hour
+        add_digit(&mut date_col, digit as u8, date, german);
+        // add_digit wraps from the last date digit to the first => back to the hour
         *cursor = if date_col < before {
             0
         } else {
@@ -1088,16 +1121,16 @@ fn enter_digit(cursor: &mut usize, digit: u32, minute: &mut u32, date: &mut Naiv
     }
 }
 
-fn next_field(cursor: usize) -> usize {
-    [3, DATE_OFFSET, DATE_OFFSET + 5, DATE_OFFSET + 8]
+fn next_field(cursor: usize, german: bool) -> usize {
+    field_starts(german)
         .into_iter()
         .find(|&start| start > cursor)
         .unwrap_or(0)
 }
 
-fn cursor_back(cursor: usize) -> usize {
+fn cursor_back(cursor: usize, german: bool) -> usize {
     let cursor = cursor.saturating_sub(1);
-    if SEPARATOR_COLUMNS.contains(&cursor) {
+    if separator_columns(german).contains(&cursor) {
         cursor - 1
     } else {
         cursor
@@ -1121,6 +1154,7 @@ fn main() -> Result<()> {
     let mut query = None;
     let mut output_filename = None;
     let mut debug = false;
+    let mut german = false;
     let mut start_date: NaiveDate = chrono::Local::now().naive_local().date();
     for arg in std::env::args().skip(1) {
         if arg == "--help" || arg == "-h" {
@@ -1153,6 +1187,8 @@ fn main() -> Result<()> {
             output_filename = Some(arg.strip_prefix("--output-filename=").unwrap().to_string());
         } else if arg == "--debug" {
             debug = true;
+        } else if arg == "--german" {
+            german = true;
         } else if is_string_iso_date(&arg) {
             start_date = NaiveDate::parse_from_str(&arg, "%Y-%m-%d")
                 .with_context(|| format!("Failed to parsed date '{}'", arg))?;
@@ -1242,6 +1278,7 @@ fn main() -> Result<()> {
             selected,
             &mut scroll,
             cursor_column,
+            german,
             &warnings,
             debug_line,
         )?;
@@ -1260,8 +1297,8 @@ fn main() -> Result<()> {
             Event::Key(Key::End) => selected = day.view.row_start(n_rows - 1),
             Event::Key(Key::Left) => date -= chrono::Duration::days(1),
             Event::Key(Key::Right) => date += chrono::Duration::days(1),
-            Event::Key(Key::Backspace) => cursor_column = cursor_back(cursor_column),
-            Event::Key(Key::Tab) => cursor_column = next_field(cursor_column),
+            Event::Key(Key::Backspace) => cursor_column = cursor_back(cursor_column, german),
+            Event::Key(Key::Tab) => cursor_column = next_field(cursor_column, german),
             Event::Key(Key::Char('.')) => date = chrono::Local::now().naive_local().date(),
             Event::Key(Key::Char(',')) => date = start_date,
             Event::Key(Key::Char('<')) => {
@@ -1271,7 +1308,13 @@ fn main() -> Result<()> {
                 date = chrono::Local::now().naive_local().date() + chrono::Duration::days(1)
             }
             Event::Key(Key::Char(c)) if c.is_ascii_digit() => {
-                enter_digit(&mut cursor_column, c as u32 - '0' as u32, &mut selected, &mut date);
+                enter_digit(
+                    &mut cursor_column,
+                    c as u32 - '0' as u32,
+                    &mut selected,
+                    &mut date,
+                    german,
+                );
             }
             Event::Key(Key::Char(c)) => {
                 if let Some((weekday, forward)) = weekday_for_key(c) {
@@ -1476,12 +1519,12 @@ mod tests {
         let mut date = d("2026-11-30");
         let mut cursor = 0;
         for digit in [0, 8, 4, 5] {
-            enter_digit(&mut cursor, digit, &mut minute, &mut date);
+            enter_digit(&mut cursor, digit, &mut minute, &mut date, false);
         }
         assert_eq!((fmt_hm(minute), cursor), ("08:45".to_string(), DATE_OFFSET));
         // invalid digits are ignored, the cursor stays
         let mut cursor = 3;
-        enter_digit(&mut cursor, 7, &mut minute, &mut date);
+        enter_digit(&mut cursor, 7, &mut minute, &mut date, false);
         assert_eq!((fmt_hm(minute), cursor), ("08:45".to_string(), 3));
         let mut m = 15 * 60;
         assert!(time_digit(&mut m, 0, 2));
@@ -1489,22 +1532,40 @@ mod tests {
         assert!(!time_digit(&mut m, 1, 7));
         // the date part still works, wrapping around to the hour at the end
         let mut cursor = DATE_OFFSET + 8;
-        enter_digit(&mut cursor, 0, &mut minute, &mut date);
-        enter_digit(&mut cursor, 1, &mut minute, &mut date);
+        enter_digit(&mut cursor, 0, &mut minute, &mut date, false);
+        enter_digit(&mut cursor, 1, &mut minute, &mut date, false);
         assert_eq!((date, cursor), (d("2026-11-01"), 0));
     }
 
     #[test]
+    fn test_german_entry() {
+        let mut minute = 10 * 60;
+        let mut date = d("2026-11-30");
+        let mut cursor = 0;
+        for digit in [1, 4, 3, 0, 1, 5, 0, 3, 2, 0, 2, 7] {
+            enter_digit(&mut cursor, digit, &mut minute, &mut date, true);
+        }
+        // the last year digit wraps back to the hour
+        assert_eq!((fmt_hm(minute), date, cursor), ("14:30".to_string(), d("2027-03-15"), 0));
+    }
+
+    #[test]
     fn test_cursor_fields() {
-        assert_eq!(next_field(0), 3);
-        assert_eq!(next_field(3), DATE_OFFSET);
-        assert_eq!(next_field(DATE_OFFSET), DATE_OFFSET + 5);
-        assert_eq!(next_field(DATE_OFFSET + 5), DATE_OFFSET + 8);
-        assert_eq!(next_field(DATE_OFFSET + 8), 0);
-        assert_eq!(cursor_back(3), 1);
-        assert_eq!(cursor_back(DATE_OFFSET), 4);
-        assert_eq!(cursor_back(DATE_OFFSET + 5), DATE_OFFSET + 3);
-        assert_eq!(cursor_back(0), 0);
+        assert_eq!(next_field(0, false), 3);
+        assert_eq!(next_field(3, false), DATE_OFFSET);
+        assert_eq!(next_field(DATE_OFFSET, false), DATE_OFFSET + 5);
+        assert_eq!(next_field(DATE_OFFSET + 5, false), DATE_OFFSET + 8);
+        assert_eq!(next_field(DATE_OFFSET + 8, false), 0);
+        assert_eq!(cursor_back(3, false), 1);
+        assert_eq!(cursor_back(DATE_OFFSET, false), 4);
+        assert_eq!(cursor_back(DATE_OFFSET + 5, false), DATE_OFFSET + 3);
+        assert_eq!(cursor_back(0, false), 0);
+        // dd.mm.yyyy
+        assert_eq!(next_field(DATE_OFFSET, true), DATE_OFFSET + 3);
+        assert_eq!(next_field(DATE_OFFSET + 3, true), DATE_OFFSET + 6);
+        assert_eq!(next_field(DATE_OFFSET + 6, true), 0);
+        assert_eq!(cursor_back(DATE_OFFSET + 3, true), DATE_OFFSET + 1);
+        assert_eq!(cursor_back(DATE_OFFSET + 6, true), DATE_OFFSET + 4);
     }
 
     #[test]
