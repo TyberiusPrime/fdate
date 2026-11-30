@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Datelike;
 use tuikit::prelude::*;
+use fdate::is_string_iso_date;
 
 const MAX_SEARCH_RESULT_DEFAULT: usize = 5;
 
@@ -61,24 +62,6 @@ pub fn print_help() {
     println!("\t --search=<external command> - Whenever the date is changed, call this command with the date as argument. Use '{{}}' as placeholder for the date. The results are shown below the date selection, up to --max-results lines");
     println!("\t --max-results=<number> - Maximum number of lines to show for --search. Default: {MAX_SEARCH_RESULT_DEFAULT}");
     println!("\t --output-filename<filename> - write chosen date to this file as well as outputing it on stdout");
-}
-
-fn is_string_iso_date(maybe_a_date: &str) -> bool {
-    if maybe_a_date.len() != 10 {
-        return false;
-    }
-    if maybe_a_date.chars().nth(4).unwrap() != '-' || maybe_a_date.chars().nth(7).unwrap() != '-' {
-        return false;
-    }
-    for (i, c) in maybe_a_date.chars().enumerate() {
-        if i == 4 || i == 7 {
-            continue;
-        }
-        if !c.is_ascii_digit() {
-            return false;
-        }
-    }
-    true
 }
 
 fn main() -> Result<()> {

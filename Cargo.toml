@@ -13,3 +13,12 @@ calendarize = "1.1.0"
 chrono = "0.4.30"
 shell-words = "1.1.0"
 tuikit = "0.5.0"
+
+
+[[bin]]
+  name = "fdate"
+
+[[bin]]
+  name = "fdate-singleday"
+
+
