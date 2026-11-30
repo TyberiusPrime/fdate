@@ -17,30 +17,58 @@ pub fn is_string_iso_date(maybe_a_date: &str) -> bool {
     true
 }
 
-pub fn parse_to_arguments_replace(
-    cmd: &str,
-    replacement: Option<&str>,
-    add_if_not_found: bool,
-) -> Vec<String> {
-    let mut parsed = shell_words::split(cmd).expect("failed to parse search_cmd");
-    if let Some(replacement) = replacement {
-        let hit = parsed
-            .iter()
-            .enumerate()
-            .find(|(_, x)| x == &"{}")
-            .map(|x| x.0);
-        match hit {
-            Some(x) => {
-                parsed[x] = replacement.to_string();
-            }
-            None => {
-                if add_if_not_found {
-                    parsed.push(replacement.to_string());
-                }
-            }
+/// An external command with '{}' date placeholders, as passed to --search / --query.
+///
+/// Split shell-style once, up front, so quoting errors are reported at startup
+/// instead of on the first date change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DateCommand {
+    args: Vec<String>,
+}
+
+impl DateCommand {
+    pub fn parse(cmd: &str) -> anyhow::Result<DateCommand> {
+        let args = shell_words::split(cmd)
+            .map_err(|e| anyhow::anyhow!("Failed to parse command '{}': {}", cmd, e))?;
+        if args.is_empty() {
+            anyhow::bail!("Empty command");
         }
+        Ok(DateCommand { args })
     }
-    parsed
+
+    /// Every '{}' in every argument (also inside one, like '--date={}' or
+    /// 'sh -c "khal list {}"') becomes the date. Without any '{}', the date is
+    /// appended as the last argument.
+    pub fn args_for(&self, date: &str) -> Vec<String> {
+        let mut args: Vec<String> = self.args.iter().map(|a| a.replace("{}", date)).collect();
+        if !self.args.iter().any(|a| a.contains("{}")) {
+            args.push(date.to_string());
+        }
+        args
+    }
+
+    /// Run for `date`, returning stdout.
+    ///
+    /// A non-zero exit only counts as failure if the command also wrote to
+    /// stderr - so 'grep' finding nothing (exit 1, silent) is just no results.
+    pub fn run(&self, date: chrono::NaiveDate) -> anyhow::Result<String> {
+        use anyhow::Context;
+        let args = self.args_for(&date.format("%Y-%m-%d").to_string());
+        let output = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .output()
+            .with_context(|| format!("'{}' failed to run", args[0]))?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() && !stderr.trim().is_empty() {
+            anyhow::bail!(
+                "'{}' failed ({}): {}",
+                args[0],
+                output.status,
+                stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
+            );
+        }
+        String::from_utf8(output.stdout).with_context(|| format!("'{}' output is not utf8", args[0]))
+    }
 }
 
 /// Replace the digit at `col` of the ISO formatted `date`, advancing `col`.
@@ -69,5 +97,50 @@ pub fn add_digit(col: &mut usize, digit: u8, date: &mut chrono::NaiveDate) {
         } else if *col == 4 + 3 + 3 {
             *col = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(cmd: &str) -> Vec<String> {
+        DateCommand::parse(cmd).unwrap().args_for("2026-11-30")
+    }
+
+    #[test]
+    fn test_date_command_placeholders() {
+        assert_eq!(args("cal {}"), vec!["cal", "2026-11-30"]);
+        assert_eq!(args("cal"), vec!["cal", "2026-11-30"]);
+        assert_eq!(args("cal --date={}"), vec!["cal", "--date=2026-11-30"]);
+        assert_eq!(
+            args("grep {} ~/cal/{}.txt"),
+            vec!["grep", "2026-11-30", "~/cal/2026-11-30.txt"]
+        );
+        assert_eq!(
+            args("sh -c 'khal list {} {}'"),
+            vec!["sh", "-c", "khal list 2026-11-30 2026-11-30"]
+        );
+    }
+
+    #[test]
+    fn test_date_command_parse_errors() {
+        assert!(DateCommand::parse("echo 'unbalanced").is_err());
+        assert!(DateCommand::parse("   ").is_err());
+    }
+
+    #[test]
+    fn test_date_command_run() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let out = DateCommand::parse("echo day={}").unwrap().run(date).unwrap();
+        assert_eq!(out, "day=2026-11-30\n");
+        // silent non-zero exit (grep without match) is just empty output
+        assert_eq!(DateCommand::parse("sh -c 'exit 1'").unwrap().run(date).unwrap(), "");
+        let err = DateCommand::parse("sh -c 'echo broken >&2; exit 2'")
+            .unwrap()
+            .run(date)
+            .unwrap_err();
+        assert!(format!("{}", err).contains("broken"));
+        assert!(DateCommand::parse("does-not-exist-fdate").unwrap().run(date).is_err());
     }
 }

@@ -26,3 +26,36 @@ week number. Years go over 9000. Digit year input does max four digits.
 The decamillenium ends on a Sunday, apparently. The year 9999 ends on a Friday though.
 
 ![fdate demonstration gif](./docs/demo.gif)
+
+
+## fdate-singleday
+
+Later, I wanted something that shows a single day, in color full blocks.
+
+So in the same scriptable, extensible spirit of fdate,
+we now have fdate-singleday:
+
+![fdate-singleday demonstration gif](./docs/singleday.gif)
+
+Refer to --help for the full list of options.
+
+Give it a `--query='<command> {}'`  and it will parse time blocks
+from it's output. {} is replaced with the date queried, and changing
+the date will rerun the command. Can be as simple as 'cat {}.txt'.
+
+Supports variable start times, stop times and block lengths.
+Colors can assigned by @tag, use --tag-colors=sometag=#rrggbb.
+Default colors for unassigned tags are consistently associated to
+--colors (a comma separated list of #rgb).
+
+Tags @start and @stop are special, don't get an entry, but a nice
+little arrow and a text below the hour with the exact time.
+
+
+Keyboard input is mostly the same as for fdate, with regards to 
+day navigation. Up/down select a time. Number input starts with time. 
+Output is the chosen <yy-mm-dd> <hh:MM>.
+
+
+
+

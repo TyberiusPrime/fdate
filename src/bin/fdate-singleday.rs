@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::{Datelike, NaiveDate, Timelike};
-use fdate::{add_digit, is_string_iso_date, parse_to_arguments_replace};
-use std::collections::HashMap;
+use fdate::{add_digit, is_string_iso_date, DateCommand};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{IsTerminal, Read};
 use tuikit::prelude::*;
 
@@ -19,6 +19,12 @@ const NOW_MARKER_COLOR: Color = Color::Rgb(0xff, 0x40, 0x40);
 const START_MARKER_COLOR: Color = Color::Rgb(0x40, 0xd0, 0x40);
 /// ▶ in the │ column for @stop entries
 const STOP_MARKER_COLOR: Color = Color::Rgb(0xc0, 0xc0, 0xc0);
+/// Text on colored blocks - true rgb, since the ANSI 'white' / 'black' are
+/// whatever the terminal theme makes of them (usually a grey for white).
+const TEXT_ON_DARK_COLOR: Color = Color::Rgb(0xff, 0xff, 0xff);
+const TEXT_ON_LIGHT_COLOR: Color = Color::Rgb(0x00, 0x00, 0x00);
+/// Block times are the text color faded this far towards the block color.
+const MUTED_TEXT_FADE: f32 = 0.4;
 
 pub fn print_help() {
     println!("fdate-singleday - show one day interactive in console...");
@@ -27,6 +33,7 @@ pub fn print_help() {
     println!("                           2026-01-01 10:30-11:30 Go for a run");
     println!("                           10:30-11:30 Go for a run");
     println!("                           10:30 Go for a run (and assume --block-len duration)");
+    println!("                           1030-1130 Go for a run (military time works everywhere)");
     println!("Entries without a date belong to the default date (or the date passed to --query).");
     println!("Words starting with @ are tags. @start / @stop entries are shown as markers, not blocks.");
     println!("Keyboard input:");
@@ -56,10 +63,11 @@ pub fn print_help() {
     println!("\t --start=<hour:minute> - days start here (default: 08:00 or min of time, rounded down on hour)");
     println!("\t --end=<hour:minute> - days end here (default: 18:00 or max of time, rounded up on hour)");
     println!("\t --colors=<...> - list of #rgb colors, comma separated. Blocks pick one by (hashing) their first @tag, untagged blocks stay uncolored.");
-    println!("\t\t @tag=#rgb entries (same list) fix the color for a tag.");
-    println!("\t\t --colors= for no color whatsoever.");
+    println!("\t\t Default: {COLORS_DEFAULT}. --colors= for no hashed colors at all.");
+    println!("\t --tag-colors=<...> - fixed colors for some tags: @tag=#rgb, comma separated (option may be repeated).");
+    println!("\t\t Independent of --colors: other tags still get theirs from the --colors list.");
     println!("\t --title=<whatever> - show this as title (before chosen date)");
-    println!("\t --query=<external command> - Whenever the date is changed, call this command with the date as argument. Use '{{}}' as placeholder for the date. The results are parsed like the initial input");
+    println!("\t --query=<external command> - Whenever the date is changed, call this command with the date as argument. Use '{{}}' as placeholder for the date (also inside arguments, e.g. --date={{}}); without one, the date is appended. The results are parsed like the initial input");
     println!("\t --output-filename=<filename> - write chosen date & time to this file as well as outputing it on stdout");
 }
 
@@ -111,8 +119,13 @@ impl Entry {
     }
 }
 
+/// 'H:MM', 'HH:MM' or military 'HHMM'
 fn parse_hm(s: &str) -> Option<u32> {
-    let (h, m) = s.split_once(':')?;
+    let (h, m) = match s.split_once(':') {
+        Some(hm) => hm,
+        None if s.len() == 4 => s.split_at(2),
+        None => return None,
+    };
     if h.is_empty()
         || h.len() > 2
         || m.len() != 2
@@ -244,18 +257,33 @@ fn parse_color(s: &str) -> Result<Color> {
     }
 }
 
-/// '#rgb,#rgb' and/or '@tag=#rgb,@other=#rgb'. Empty => no colors at all.
-fn parse_colors(spec: &str) -> Result<Colors> {
-    let mut colors = Colors::default();
-    for part in spec.split(',').map(str::trim).filter(|x| !x.is_empty()) {
-        if let Some((tag, color)) = part.split_once('=') {
+fn color_list(spec: &str) -> impl Iterator<Item = &str> {
+    spec.split(',').map(str::trim).filter(|x| !x.is_empty())
+}
+
+/// --colors: '#rgb,#rrggbb,...' - the colors tags are hashed onto. Empty => none.
+fn parse_palette(spec: &str) -> Result<Vec<Color>> {
+    color_list(spec)
+        .map(|part| {
+            if part.contains('=') {
+                bail!("'{}': colors for specific tags go into --tag-colors=", part);
+            }
+            parse_color(part)
+        })
+        .collect()
+}
+
+/// --tag-colors: '@tag=#rgb,@other=#rgb' (the '@' is optional).
+fn parse_tag_colors(spec: &str) -> Result<HashMap<String, Color>> {
+    color_list(spec)
+        .map(|part| {
+            let (tag, color) = part
+                .split_once('=')
+                .with_context(|| format!("'{}' is not @tag=#rgb", part))?;
             let tag = format!("@{}", tag.trim().trim_start_matches('@'));
-            colors.by_tag.insert(tag, parse_color(color)?);
-        } else {
-            colors.palette.push(parse_color(part)?);
-        }
-    }
-    Ok(colors)
+            Ok((tag, parse_color(color)?))
+        })
+        .collect()
 }
 
 /// FNV-1a - stable across runs and rust versions, unlike std's DefaultHasher
@@ -444,6 +472,17 @@ impl Day {
         self.blocks.iter().filter(move |b| b.overlaps(from, to))
     }
 
+    /// Lanes in use in this row (0 if no block covers it).
+    fn lanes_in_row(&self, row: usize) -> usize {
+        self.blocks_in_row(row).map(|b| b.lane + 1).max().unwrap_or(0)
+    }
+
+    /// Where text starts in this row, relative to the content area:
+    /// right after the lanes used in this row, not the day's widest overlap.
+    fn text_col(&self, row: usize) -> usize {
+        self.lanes_in_row(row).max(1) + 1
+    }
+
     /// The row a block's text goes into: the one containing its start (or the first visible one).
     fn first_row(&self, block: &Block) -> Option<usize> {
         if block.overlaps(self.view.start, self.view.end) {
@@ -514,13 +553,13 @@ struct QueryState {
 }
 
 impl QueryState {
-    fn refresh(&mut self, query_cmd: &Option<String>, date: NaiveDate, block_len: u32) {
+    fn refresh(&mut self, query_cmd: &Option<DateCommand>, date: NaiveDate, block_len: u32) {
         let Some(query_cmd) = query_cmd else { return };
         if self.date == Some(date) {
             return;
         }
         self.date = Some(date);
-        match run_query(date, query_cmd) {
+        match query_cmd.run(date) {
             Ok(output) => {
                 let (entries, unparsed) = parse_entries(&output, date, block_len);
                 self.entries = entries;
@@ -534,27 +573,6 @@ impl QueryState {
             }
         }
     }
-}
-
-fn run_query(date: NaiveDate, query_cmd: &str) -> Result<String> {
-    let args = parse_to_arguments_replace(
-        query_cmd,
-        Some(&format!("{}", date.format("%Y-%m-%d"))),
-        true,
-    );
-    let output = std::process::Command::new(&args[0])
-        .args(&args[1..])
-        .output()
-        .with_context(|| format!("query '{}' failed to run", args[0]))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "query failed ({}): {}",
-            output.status,
-            stderr.lines().next().unwrap_or("")
-        );
-    }
-    String::from_utf8(output.stdout).context("query output is not utf8")
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +606,18 @@ impl Screen<'_> {
     }
 }
 
+/// Secondary text (block times): the text color for `bg`, faded towards `bg`.
+/// Terminal grey on uncolored rows.
+fn muted_text_on(bg: Color) -> Color {
+    match (text_color_on(bg), bg) {
+        (Color::Rgb(tr, tg, tb), Color::Rgb(br, bg_, bb)) => {
+            let mix = |t: u8, b: u8| (t as f32 + (b as f32 - t as f32) * MUTED_TEXT_FADE).round() as u8;
+            Color::Rgb(mix(tr, br), mix(tg, bg_), mix(tb, bb))
+        }
+        _ => Color::LIGHT_BLACK,
+    }
+}
+
 /// Black or white, whichever reads better on `bg`.
 /// Terminals draw underlines in the text color, so this also colors the block separator.
 fn text_color_on(bg: Color) -> Color {
@@ -596,13 +626,140 @@ fn text_color_on(bg: Color) -> Color {
         Color::Rgb(r, g, b) => {
             let luminance = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
             if luminance >= 128.0 {
-                Color::BLACK
+                TEXT_ON_LIGHT_COLOR
             } else {
-                Color::WHITE
+                TEXT_ON_DARK_COLOR
             }
         }
-        _ => Color::BLACK,
+        _ => TEXT_ON_LIGHT_COLOR,
     }
+}
+
+const CONTENT_COL: usize = 9;
+
+/// How one character of entry text is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Style {
+    /// None => black / white, whatever reads on the cell's background
+    fg: Option<Color>,
+    /// None => keep the cell's background; Some(None) => terminal default
+    bg: Option<Option<Color>>,
+    /// secondary text: fg from muted_text_on() (ignores `fg`)
+    muted: bool,
+}
+
+type StyledLine = Vec<(char, Style)>;
+
+/// Flow styled text over lines of the given widths, breaking at spaces
+/// (or mid-word, if a word doesn't fit a line at all). If it doesn't fit,
+/// the last line ends in '…'.
+fn flow(chars: &[(char, Style)], widths: &[usize]) -> Vec<StyledLine> {
+    let mut lines = Vec::new();
+    let mut pos = 0;
+    for (ii, &width) in widths.iter().enumerate() {
+        if ii > 0 {
+            while pos < chars.len() && chars[pos].0 == ' ' {
+                pos += 1;
+            }
+        }
+        let rest = &chars[pos..];
+        let mut take = rest.len().min(width);
+        if take < rest.len() && rest[take].0 != ' ' {
+            if let Some(space) = rest[..take].iter().rposition(|c| c.0 == ' ') {
+                if space > 0 {
+                    take = space;
+                }
+            }
+        }
+        lines.push(rest[..take].to_vec());
+        pos += take;
+    }
+    if chars[pos..].iter().any(|c| c.0 != ' ') {
+        if let (Some(line), Some(&width)) = (lines.last_mut(), widths.last()) {
+            while line.last().map_or(false, |c| c.0 == ' ') {
+                line.pop();
+            }
+            if width > 0 {
+                line.truncate(width - 1);
+                let style = line.last().map(|c| c.1).unwrap_or_default();
+                line.push(('…', style));
+            }
+        }
+    }
+    lines
+}
+
+/// The entry text of each row of the view. A block's text starts in its first
+/// row and may continue in its following rows - up to the next row in which
+/// another text starts. Blocks starting in the same row share their lines.
+fn layout_text(day: &Day, content_width: usize) -> Vec<StyledLine> {
+    let n_rows = day.view.n_rows();
+    // first row => (text, last row it may use)
+    let mut groups: BTreeMap<usize, (Vec<(String, Style)>, usize)> = BTreeMap::new();
+    let grey = |bg| Style {
+        fg: None,
+        bg,
+        muted: true,
+    };
+    for b in &day.blocks {
+        let Some(first) = day.first_row(b) else {
+            continue;
+        };
+        let e = &b.entry;
+        let last = day.view.row_of(e.end.min(day.view.end) - 1);
+        let group = groups.entry(first).or_insert((Vec::new(), first));
+        group.1 = group.1.max(last);
+        let bg = Some(b.color);
+        if !group.0.is_empty() {
+            group.0.push(("  ".to_string(), Style::default()));
+        }
+        if !e.text.is_empty() {
+            group.0.push((
+                format!("{}  ", e.text),
+                Style {
+                    bg,
+                    ..Style::default()
+                },
+            ));
+        }
+        let time = if e.open_end {
+            format!("{}– (open, {}m)", fmt_hm(e.start), e.end - e.start)
+        } else {
+            format!("{}–{} ({}m)", fmt_hm(e.start), fmt_hm(e.end), e.end - e.start)
+        };
+        group.0.push((time, grey(bg)));
+    }
+    // markers without a free row for their time (see Day::marker_row) go inline
+    for m in &day.markers {
+        if day.marker_row(m).is_some() || m.start < day.view.start || m.start >= day.view.end {
+            continue;
+        }
+        let row = day.view.row_of(m.start);
+        let group = groups.entry(row).or_insert((Vec::new(), row));
+        if !group.0.is_empty() {
+            group.0.push(("  ".to_string(), Style::default()));
+        }
+        group.0.push((format!("{} {}", fmt_hm(m.start), m.text), grey(None)));
+    }
+
+    let mut lines = vec![Vec::new(); n_rows];
+    let firsts: Vec<usize> = groups.keys().copied().collect();
+    for (ii, (&first, (runs, last))) in groups.iter().enumerate() {
+        let next = firsts.get(ii + 1).copied().unwrap_or(n_rows);
+        let rows: Vec<usize> = (first..=(*last).min(next - 1)).collect();
+        let widths: Vec<usize> = rows
+            .iter()
+            .map(|&r| content_width.saturating_sub(day.text_col(r)))
+            .collect();
+        let chars: Vec<(char, Style)> = runs
+            .iter()
+            .flat_map(|(text, style)| text.chars().map(move |c| (c, *style)))
+            .collect();
+        for (row, line) in rows.into_iter().zip(flow(&chars, &widths)) {
+            lines[row] = line;
+        }
+    }
+    lines
 }
 
 /// The content area of one row as cells, so block colors can fill up to the
@@ -657,6 +814,7 @@ fn draw_row(
     selected: Option<u32>,
     now_minute: Option<u32>,
     lane_char: char,
+    text: &StyledLine,
 ) -> Result<()> {
     let grey = attr_fg(Color::LIGHT_BLACK);
     let (from, to) = (day.view.row_start(row), day.view.row_end(row));
@@ -699,7 +857,7 @@ fn draw_row(
         None => screen.print(screen_row, 7, &lane_char.to_string(), grey)?,
     };
 
-    let content_col = 9;
+    let content_col = CONTENT_COL;
     let mut cells = Cells(vec![
         (' ', Attr::default());
         screen.width.saturating_sub(content_col)
@@ -722,30 +880,18 @@ fn draw_row(
         cells.write(0, "·", Some(Color::LIGHT_BLACK));
     }
 
-    // text starts right after the lanes used in this row, not the day's widest overlap
-    let lanes_in_row = covering.iter().map(|b| b.lane + 1).max().unwrap_or(0);
-    let mut col = lanes_in_row.max(1) + 1;
-    for b in day.blocks.iter().filter(|b| day.first_row(b) == Some(row)) {
-        let e = &b.entry;
-        let time = if e.open_end {
-            format!("{}– (open, {}m)", fmt_hm(e.start), e.end - e.start)
-        } else {
-            format!("{}–{} ({}m)", fmt_hm(e.start), fmt_hm(e.end), e.end - e.start)
-        };
-        let text_len = if e.text.is_empty() {
-            0
-        } else {
-            e.text.chars().count() + 2
-        };
-        cells.set_bg(col, col + text_len + time.chars().count(), b.color);
-        if !e.text.is_empty() {
-            col = cells.write(col, &e.text, None) + 2;
+    let lanes_in_row = day.lanes_in_row(row);
+    for (ii, (c, style)) in text.iter().enumerate() {
+        let col = day.text_col(row) + ii;
+        if let Some(bg) = style.bg {
+            cells.set_bg(col, col + 1, bg);
         }
-        col = cells.write(col, &time, Some(Color::LIGHT_BLACK)) + 2;
-    }
-    for m in markers.iter().filter(|m| day.marker_row(m).is_none()) {
-        let text = format!("{} {}", fmt_hm(m.start), m.text);
-        col = cells.write(col, &text, Some(Color::LIGHT_BLACK)) + 2;
+        let fg = if style.muted {
+            cells.0.get(col).map(|cell| muted_text_on(cell.1.bg))
+        } else {
+            style.fg
+        };
+        cells.write(col, &c.to_string(), fg);
     }
 
     if day.needs_separator(row) {
@@ -802,6 +948,7 @@ fn draw(
     }
     *scroll = (*scroll).min(n_rows - visible);
 
+    let text = layout_text(day, width.saturating_sub(CONTENT_COL));
     for (ii, row) in (*scroll..*scroll + visible).enumerate() {
         // '⋮' signals there is more above / below
         let lane_char = if (ii == 0 && *scroll > 0) || (ii + 1 == visible && row + 1 < n_rows) {
@@ -810,7 +957,16 @@ fn draw(
             '│'
         };
         let row_selected = (row == sel_row).then_some(selected);
-        draw_row(&screen, day, row, 1 + ii, row_selected, now_minute, lane_char)?;
+        draw_row(
+            &screen,
+            day,
+            row,
+            1 + ii,
+            row_selected,
+            now_minute,
+            lane_char,
+            &text[row],
+        )?;
     }
 
     let summary_row = 1 + visible;
@@ -946,7 +1102,10 @@ fn main() -> Result<()> {
     let mut block_len = BLOCK_LEN_DEFAULT;
     let mut day_start = None;
     let mut day_end = None;
-    let mut colors = parse_colors(COLORS_DEFAULT)?;
+    let mut colors = Colors {
+        palette: parse_palette(COLORS_DEFAULT)?,
+        by_tag: HashMap::new(),
+    };
     let mut query = None;
     let mut output_filename = None;
     let mut debug = false;
@@ -971,9 +1130,13 @@ fn main() -> Result<()> {
         } else if arg.starts_with("--end=") {
             day_end = Some(parse_time_arg(&arg, "--end=")?);
         } else if arg.starts_with("--colors=") {
-            colors = parse_colors(arg.strip_prefix("--colors=").unwrap())?;
+            colors.palette = parse_palette(arg.strip_prefix("--colors=").unwrap())?;
+        } else if arg.starts_with("--tag-colors=") {
+            colors
+                .by_tag
+                .extend(parse_tag_colors(arg.strip_prefix("--tag-colors=").unwrap())?);
         } else if arg.starts_with("--query=") {
-            query = Some(arg.strip_prefix("--query=").unwrap().to_string());
+            query = Some(DateCommand::parse(arg.strip_prefix("--query=").unwrap())?);
         } else if arg.starts_with("--output-filename=") {
             output_filename = Some(arg.strip_prefix("--output-filename=").unwrap().to_string());
         } else if arg == "--debug" {
@@ -1017,10 +1180,10 @@ fn main() -> Result<()> {
 
     query_state.refresh(&query, start_date, block_len);
     let initial_view = build_day(start_date, &query_state, None).view;
-    let initial_rows = initial_view.n_rows();
-    // tuikit caps this to the terminal height; we scroll if necessary
-    let term: Term<()> =
-        Term::with_height(TermHeight::Fixed(initial_rows + 2 + debug as usize)).unwrap();
+    // full height => tuikit switches to the alternate screen, i.e. we start on
+    // a cleared screen, and get the old content back on exit. We scroll if
+    // the day is still too long.
+    let term: Term<()> = Term::with_height(TermHeight::Percent(100)).unwrap();
 
     let now = chrono::Local::now().naive_local();
     let mut date = start_date;
@@ -1050,8 +1213,12 @@ fn main() -> Result<()> {
         if let Some(error) = &query_state.error {
             warnings.push(error.clone());
         }
+        // same as fdate --debug: the key that led to this screen
         let debug_line = if debug {
-            Some(format!("Last event: {:?}", last_event))
+            Some(match &last_event {
+                Some(Event::Key(key)) => format!("Key pressed: {:?}", key),
+                _ => String::new(),
+            })
         } else {
             None
         };
@@ -1147,6 +1314,17 @@ mod tests {
         assert_eq!(e.tags, vec!["@sport"]);
         let e = parse_line("9:05 Coffee", def, 15).unwrap();
         assert_eq!((e.start, e.end), (545, 560));
+        let e = parse_line("0900-1030 military", def, 15).unwrap();
+        assert_eq!((e.start, e.end, e.text.as_str()), (540, 630, "military"));
+        let e = parse_line("2026-01-01 0900..10:30 mixed", def, 15).unwrap();
+        assert_eq!((e.date, e.start, e.end), (d("2026-01-01"), 540, 630));
+        let e = parse_line("1400 single", def, 15).unwrap();
+        assert_eq!((e.start, e.end), (840, 855));
+        assert!(parse_line("1400- open", def, 15).unwrap().open_end);
+        assert!(parse_line("2400 nope", def, 15).is_none());
+        assert!(parse_line("0960 nope", def, 15).is_none());
+        assert!(parse_line("900 nope", def, 15).is_none());
+        assert!(parse_line("09001 nope", def, 15).is_none());
         let e = parse_line("23:55 late", def, 15).unwrap();
         assert_eq!(e.end, MINUTES_PER_DAY);
         assert!(parse_line("11:30-10:30 backwards", def, 15).is_none());
@@ -1168,17 +1346,27 @@ mod tests {
         assert_eq!(unparsed, 1);
     }
 
+    fn colors(palette: &str, tags: &str) -> Colors {
+        Colors {
+            palette: parse_palette(palette).unwrap(),
+            by_tag: parse_tag_colors(tags).unwrap(),
+        }
+    }
+
     #[test]
     fn test_colors() {
-        let c = parse_colors("#f00,@focus=#00ff00").unwrap();
-        assert_eq!(c.palette, vec![Color::Rgb(255, 0, 0)]);
-        assert_eq!(c.by_tag["@focus"], Color::Rgb(0, 255, 0));
-        assert!(parse_colors("").unwrap().palette.is_empty());
-        assert!(parse_colors("red").is_err());
+        assert_eq!(parse_palette("#f00, #00ff00").unwrap(), vec![Color::Rgb(255, 0, 0), Color::Rgb(0, 255, 0)]);
+        assert!(parse_palette("").unwrap().is_empty());
+        assert!(parse_palette("red").is_err());
+        assert!(parse_palette("@focus=#f00").is_err());
+        let tags = parse_tag_colors("@focus=#00ff00,admin=#123").unwrap();
+        assert_eq!(tags["@focus"], Color::Rgb(0, 255, 0));
+        assert_eq!(tags["@admin"], Color::Rgb(0x11, 0x22, 0x33));
+        assert!(parse_tag_colors("#f00").is_err());
 
         let date = d("2026-01-01");
         let entry = |line| parse_line(line, date, 15).unwrap();
-        let c = parse_colors("#f00,#0f0,#00f,@fixed=#123").unwrap();
+        let c = colors("#f00,#0f0,#00f", "@fixed=#123");
         assert_eq!(c.color_for(&entry("10:00 untagged")), None);
         assert_eq!(c.color_for(&entry("10:00 x @fixed")), Some(Color::Rgb(0x11, 0x22, 0x33)));
         // same tag => same color, regardless of position
@@ -1187,6 +1375,10 @@ mod tests {
             c.color_for(&entry("12:00 b @work @other"))
         );
         assert!(c.color_for(&entry("10:00 a @work")).is_some());
+        // tag colors don't switch off the palette - and work without one
+        let pinned_only = colors("", "@fixed=#123");
+        assert_eq!(pinned_only.color_for(&entry("10:00 a @work")), None);
+        assert!(pinned_only.color_for(&entry("10:00 x @fixed")).is_some());
     }
 
     #[test]
@@ -1237,7 +1429,7 @@ mod tests {
             15,
             None,
             None,
-            &parse_colors("@a=#f00,@b=#0f0").unwrap(),
+            &colors("", "@a=#f00,@b=#0f0"),
         );
         assert!(!colored.needs_separator(colored.view.row_of(9 * 60 + 15)));
     }
@@ -1256,8 +1448,14 @@ mod tests {
 
     #[test]
     fn test_text_color_contrast() {
-        assert_eq!(text_color_on(Color::Rgb(0xff, 0xaa, 0x66)), Color::BLACK);
-        assert_eq!(text_color_on(Color::Rgb(0x11, 0x22, 0x55)), Color::WHITE);
+        assert_eq!(text_color_on(Color::Rgb(0xff, 0xaa, 0x66)), TEXT_ON_LIGHT_COLOR);
+        assert_eq!(text_color_on(Color::Rgb(0x11, 0x22, 0x55)), TEXT_ON_DARK_COLOR);
+        // hot pink
+        assert_eq!(text_color_on(Color::Rgb(0xe0, 0x21, 0x8a)), TEXT_ON_DARK_COLOR);
+        // times: light pink on hot pink, dark on light colors, grey without color
+        assert_eq!(muted_text_on(Color::Rgb(0xe0, 0x21, 0x8a)), Color::Rgb(0xf3, 0xa6, 0xd0));
+        assert_eq!(muted_text_on(Color::Rgb(0xff, 0xaa, 0x66)), Color::Rgb(0x66, 0x44, 0x29));
+        assert_eq!(muted_text_on(Color::Default), Color::LIGHT_BLACK);
     }
 
     #[test]
@@ -1305,6 +1503,53 @@ mod tests {
         assert_eq!((day.view.start, day.view.end), (8 * 60, 21 * 60));
         let day = Day::new_including(date, &[], 15, Some(9 * 60), Some(17 * 60), &c, Some(20 * 60));
         assert_eq!((day.view.start, day.view.end), (9 * 60, 17 * 60));
+    }
+
+    fn plain(line: &StyledLine) -> String {
+        line.iter().map(|c| c.0).collect()
+    }
+
+    #[test]
+    fn test_flow() {
+        let chars: Vec<(char, Style)> = "Deep work on the paper draft"
+            .chars()
+            .map(|c| (c, Style::default()))
+            .collect();
+        let lines: Vec<String> = flow(&chars, &[12, 12, 12]).iter().map(plain).collect();
+        assert_eq!(lines, vec!["Deep work on", "the paper", "draft"]);
+        let lines: Vec<String> = flow(&chars, &[12, 12]).iter().map(plain).collect();
+        assert_eq!(lines, vec!["Deep work on", "the paper…"]);
+        let lines: Vec<String> = flow(&chars, &[9]).iter().map(plain).collect();
+        assert_eq!(lines, vec!["Deep wor…"]);
+        // words longer than a line are split
+        let lines: Vec<String> = flow(&chars, &[3, 3]).iter().map(plain).collect();
+        assert_eq!(lines, vec!["Dee", "p…"]);
+        let lines: Vec<String> = flow(&chars, &[40]).iter().map(plain).collect();
+        assert_eq!(lines, vec!["Deep work on the paper draft"]);
+    }
+
+    #[test]
+    fn test_layout_text_uses_block_rows() {
+        let date = d("2026-01-01");
+        let (entries, _) = parse_entries(
+            "09:00-09:30 a very long description of what happens\n09:15 other\n10:00-10:15 short block with long text",
+            date,
+            15,
+        );
+        let day = Day::new(date, &[&entries], 15, None, None, &Colors::default());
+        let lines: Vec<String> = layout_text(&day, 30).iter().map(plain).collect();
+        let row = |m: u32| lines[day.view.row_of(m)].clone();
+        // 'a' has two rows, but 'other' starts its text in the second
+        assert!(row(9 * 60).starts_with("a very long"), "{:?}", row(9 * 60));
+        assert!(row(9 * 60).ends_with('…'));
+        assert!(row(9 * 60 + 15).starts_with("other"));
+        assert!(row(10 * 60).ends_with('…'));
+        assert_eq!(row(10 * 60 + 15), "");
+        let (entries, _) = parse_entries("09:00-10:00 a very long description of what happens", date, 15);
+        let day = Day::new(date, &[&entries], 15, None, None, &Colors::default());
+        let lines: Vec<String> = layout_text(&day, 30).iter().map(plain).collect();
+        let text: Vec<&str> = lines.iter().map(|l| l.as_str()).filter(|l| !l.is_empty()).collect();
+        assert_eq!(text, vec!["a very long description of", "what happens  09:00–10:00", "(60m)"]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::Datelike;
 use tuikit::prelude::*;
-use fdate::{add_digit, is_string_iso_date, parse_to_arguments_replace};
+use fdate::{add_digit, is_string_iso_date, DateCommand};
 
 const MAX_SEARCH_RESULT_DEFAULT: usize = 5;
 
@@ -33,7 +33,7 @@ pub fn print_help() {
     println!("\t YYYY--mm-dd - default / start date");
     println!("\t --title=<whatever> - show this as title (before chosen date)");
     println!("\t --highlight=<iso-date> - Highlight this date (can be passed multiple times)");
-    println!("\t --search=<external command> - Whenever the date is changed, call this command with the date as argument. Use '{{}}' as placeholder for the date. The results are shown below the date selection, up to --max-results lines");
+    println!("\t --search=<external command> - Whenever the date is changed, call this command with the date as argument. Use '{{}}' as placeholder for the date (also inside arguments, e.g. --date={{}}); without one, the date is appended. The results are shown below the date selection, up to --max-results lines");
     println!("\t --max-results=<number> - Maximum number of lines to show for --search. Default: {MAX_SEARCH_RESULT_DEFAULT}");
     println!("\t --output-filename<filename> - write chosen date to this file as well as outputing it on stdout");
 }
@@ -62,7 +62,7 @@ fn main() -> Result<()> {
                 );
             }
         } else if arg.starts_with("--search=") {
-            search = Some(arg.strip_prefix("--search=").unwrap().to_string());
+            search = Some(DateCommand::parse(arg.strip_prefix("--search=").unwrap())?);
         } else if arg.starts_with("--sort-search") {
             sort_search = true;
         } else if arg.starts_with("--output-filename=") {
@@ -338,7 +338,9 @@ fn main() -> Result<()> {
         }
 
         if let Some(search_cmd) = &search {
-            let search_result = get_search_results(date, search_cmd, max_results)?;
+            // show failures in place of the results instead of leaving the TUI
+            let search_result = get_search_results(date, search_cmd, max_results)
+                .unwrap_or_else(|e| format!("{:#}", e));
             let mut lines = search_result.split('\n').collect::<Vec<_>>();
             if sort_search {
                 lines.sort();
@@ -488,19 +490,10 @@ fn main() -> Result<()> {
 
 fn get_search_results(
     date: chrono::NaiveDate,
-    search_cmd: &str,
+    search_cmd: &DateCommand,
     max_lines: usize,
 ) -> Result<String> {
-    let search_parsed = parse_to_arguments_replace(
-        search_cmd,
-        Some(&format!("{}", date.format("%Y-%m-%d"))),
-        true,
-    );
-    let output = std::process::Command::new(&search_parsed[0])
-        .args(&search_parsed[1..])
-        .output()
-        .context("search cmd failed")?;
-    let results = String::from_utf8(output.stdout).context("invalid utf8")?;
+    let results = search_cmd.run(date)?;
     //cut results to max_lines
     let results = results
         .lines()
