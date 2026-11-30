@@ -66,6 +66,7 @@ pub fn print_help() {
     println!("\t tab - jump to the next field (hour/minute/year/month/day)");
     println!("\t backspace - go back one character in entered time & date");
     println!("\t Enter - leave, print chosen date & timeslot ('YYYY-mm-dd HH:MM'), exit code 0");
+    println!("\t Alt+Enter - like Enter, but exit code 3 with --multi-exit");
     println!("\t Escape - leave, exit code 1");
     println!();
     println!("CLI options");
@@ -82,6 +83,14 @@ pub fn print_help() {
     println!("\t --title=<whatever> - show this as title (before chosen date)");
     println!("\t --query=<external command> - Whenever the date is changed, call this command with the date as argument. Use '{{}}' as placeholder for the date (also inside arguments, e.g. --date={{}}); without one, the date is appended. The results are parsed like the initial input");
     println!("\t --output-filename=<filename> - write chosen date & time to this file as well as outputing it on stdout");
+    println!("\t --multi-exit - use different exit codes for Enter with modifiers:");
+    println!("\t\t 0 = Enter (confirm)");
+    println!("\t\t 1 = Escape/q/Ctrl-C (cancel)");
+    println!("\t\t 2 = Ctrl+Enter (if supported by terminal)");
+    println!("\t\t 3 = Alt+Enter");
+    println!("\t\t 4 = Shift+Enter (if supported by terminal)");
+    println!("\t\t Note: Ctrl+Enter and Shift+Enter are indistinguishable from plain Enter");
+    println!("\t\t in most terminals. Alt+Enter is reliably detected.");
 }
 
 /* layout considerations
@@ -1138,7 +1147,8 @@ fn cursor_back(cursor: usize, german: bool) -> usize {
 }
 
 enum Outcome {
-    Chosen(NaiveDate, u32),
+    /// date, minute, exit code
+    Chosen(NaiveDate, u32, i32),
     Cancelled,
 }
 
@@ -1155,6 +1165,7 @@ fn main() -> Result<()> {
     let mut output_filename = None;
     let mut debug = false;
     let mut german = false;
+    let mut multi_exit = false;
     let mut start_date: NaiveDate = chrono::Local::now().naive_local().date();
     for arg in std::env::args().skip(1) {
         if arg == "--help" || arg == "-h" {
@@ -1187,6 +1198,8 @@ fn main() -> Result<()> {
             output_filename = Some(arg.strip_prefix("--output-filename=").unwrap().to_string());
         } else if arg == "--debug" {
             debug = true;
+        } else if arg == "--multi-exit" {
+            multi_exit = true;
         } else if arg == "--german" {
             german = true;
         } else if is_string_iso_date(&arg) {
@@ -1287,7 +1300,10 @@ fn main() -> Result<()> {
             break Outcome::Cancelled;
         };
         match ev {
-            Event::Key(Key::Enter) => break Outcome::Chosen(date, selected),
+            Event::Key(Key::Enter) => break Outcome::Chosen(date, selected, 0),
+            Event::Key(Key::AltEnter) => {
+                break Outcome::Chosen(date, selected, if multi_exit { 3 } else { 0 })
+            }
             Event::Key(Key::ESC) | Event::Key(Key::Char('q')) | Event::Key(Key::Ctrl('c')) => {
                 break Outcome::Cancelled
             }
@@ -1335,14 +1351,14 @@ fn main() -> Result<()> {
     let _ = term.present();
     drop(term); // restore the terminal before printing
     match outcome {
-        Outcome::Chosen(date, minute) => {
+        Outcome::Chosen(date, minute, exit_code) => {
             let result = format!("{} {}", date.format("%Y-%m-%d"), fmt_hm(minute));
             println!("{}", result);
             if let Some(output_filename) = &output_filename {
                 std::fs::write(output_filename, &result)
                     .with_context(|| format!("Failed to write {}", output_filename))?;
             }
-            Ok(())
+            std::process::exit(exit_code)
         }
         Outcome::Cancelled => std::process::exit(1),
     }

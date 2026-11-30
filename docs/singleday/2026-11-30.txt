@@ -3,5 +3,6 @@
 11:00- prep the documentation @impl
 12:00 release!
 14:00..15:00 @admin
+- 17:00 happy hour
 18:00 go home
 
